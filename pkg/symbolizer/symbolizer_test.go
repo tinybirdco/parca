@@ -106,3 +106,50 @@ func TestSymbolizer(t *testing.T) {
 	require.Equal(t, "main.iteratePerTenant", location.Lines[2].Function.Name)
 	require.Equal(t, int64(23), location.Lines[2].Line)
 }
+
+// An external addr2line cannot read Go-only binaries (stripped of DWARF and
+// symtab, e.g. built with -ldflags "-s -w"), so the .gopclntab liner must win.
+func TestSymbolizerGoPclntabOnlyWithExternalAddr2line(t *testing.T) {
+	logger := log.NewNopLogger()
+	symbolizerCacheDir := t.TempDir()
+
+	cfg, err := yaml.Marshal(&client.BucketConfig{
+		Type: client.FILESYSTEM,
+		Config: filesystem.Config{
+			Directory: "testdata/",
+		},
+	})
+	require.NoError(t, err)
+
+	bucket, err := client.NewBucket(logger, cfg, "parca/store", nil)
+	require.NoError(t, err)
+
+	sym := New(
+		logger,
+		debuginfo.NewObjectStoreMetadata(logger, bucket),
+		&NoopSymbolizerCache{},
+		debuginfo.NewFetcher(debuginfo.NopDebuginfodClients{}, bucket),
+		symbolizerCacheDir,
+		"/nonexistent/addr2line",
+	)
+
+	// Go-only binary: .gopclntab, no DWARF, no symtab.
+	buildID := "595150334c6a706f4957766e4d6c7476614457742f454556526d5a2d665f79675433316e7169685f4a2f5a515a3830714d666c5a756f65714a79615154502f7057517431716e516f4b436b50696e756a474d6f"
+	location := &profile.Location{
+		Mapping: &pb.Mapping{Start: 4194304, Limit: 4603904, BuildId: buildID},
+		Address: 0x463781,
+	}
+
+	err = sym.Symbolize(context.Background(), SymbolizationRequest{
+		BuildID: buildID,
+		Mappings: []SymbolizationRequestMappingAddrs{{
+			Locations: []*profile.Location{location},
+		}},
+	})
+	require.NoError(t, err)
+
+	require.Len(t, location.Lines, 1)
+	require.Equal(t, "sync.runtime_notifyListWait", location.Lines[0].Function.Name)
+	require.Equal(t, "runtime/sema.go", location.Lines[0].Function.Filename)
+	require.Equal(t, int64(503), location.Lines[0].Line)
+}
